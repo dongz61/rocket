@@ -73,11 +73,11 @@ pub fn sys_brk(brk: usize) -> SyscallRet {
             } else {
                 // 扩展堆空间
                 // 懒分配
-                #[cfg(target_arch = "riscv64")]
-                {
-                    memory_set.remap_area_with_start_vpn(start_vpn, new_end_vpn);
-                }
-                #[cfg(target_arch = "loongarch64")]
+                // #[cfg(target_arch = "riscv64")]
+                // {
+                //     memory_set.remap_area_with_start_vpn(start_vpn, new_end_vpn);
+                // }
+                // #[cfg(target_arch = "loongarch64")]
                 {
                     // loongarch需要检查[heap_bottom, brk)中间是否有其他映射
                     let heap_range = VPNRange::new(start_vpn, new_end_vpn);
@@ -127,11 +127,11 @@ pub fn sys_brk(brk: usize) -> SyscallRet {
             }
         } else if brk < floor_to_page_size(current_brk) {
             // 需要释放页, 若start_vpn == new_end_vpn, 会将空间删除
-            #[cfg(target_arch = "riscv64")]
-            {
-                memory_set.remap_area_with_start_vpn(start_vpn, new_end_vpn);
-            }
-            #[cfg(target_arch = "loongarch64")]
+            // #[cfg(target_arch = "riscv64")]
+            // {
+            //     memory_set.remap_area_with_start_vpn(start_vpn, new_end_vpn);
+            // }
+            // #[cfg(target_arch = "loongarch64")]
             {
                 // loongarch需要检查[brk, current_brk)中间是否有其他映射
                 let old_end_vpn =
@@ -535,6 +535,16 @@ pub fn sys_munmap(start: usize, len: usize) -> SyscallRet {
         if !memory_set.remove_area_with_overlap(unmap_vpn_range) {
             log::warn!("[sys_munmap] {:#x} not found", start);
             // memory_set.page_table.dump_all_user_mapping();
+        } else {
+            // 找到了对应区域
+            if memory_set.mmap_start == end_vpn.0 << PAGE_SIZE_BITS {
+                log::info!(
+                    "[sys_munmap] reset mmap_start from {:#x} to {:#x}",
+                    memory_set.mmap_start,
+                    start_vpn.0 << PAGE_SIZE_BITS
+                );
+                memory_set.mmap_start -= (end_vpn.0 - start_vpn.0) << PAGE_SIZE_BITS;
+            }
         }
     });
     Ok(0)
@@ -918,12 +928,13 @@ impl From<i32> for MadviseAdvice {
 
 // Todo:
 pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallRet {
-    log::info!(
-        "sys_madvise: addr: {:#x}, len: {:#x}, advice: {:#x}",
-        addr,
-        len,
-        advice
-    );
+    // 8.20 tmp comment
+    // log::info!(
+    //     "sys_madvise: addr: {:#x}, len: {:#x}, advice: {:#x}",
+    //     addr,
+    //     len,
+    //     advice
+    // );
     // addr必须页对齐
     if addr % PAGE_SIZE != 0 {
         return Err(Errno::EINVAL);
@@ -961,7 +972,7 @@ pub fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallRet {
             //     }
             //     Ok(0)
             // })
-            log::info!("[sys_madvise] DontNeed: {:#x} ~ {:#x}", addr, addr + len);
+            // log::info!("[sys_madvise] DontNeed: {:#x} ~ {:#x}", addr, addr + len);
             Ok(0)
         }
         MadviseAdvice::WillNeed => {

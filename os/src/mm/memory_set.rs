@@ -396,13 +396,14 @@ impl MemorySet {
         let ph_entsize = elf_header.pt2.ph_entry_size() as usize;
         let mut entry_point = elf_header.pt2.entry_point() as usize;
         let mut aux_vec: Vec<AuxHeader> = Vec::with_capacity(64);
-        let ph_va = elf.program_header(0).unwrap().virtual_addr() as usize;
+        let mut ph_va = elf.program_header(0).unwrap().virtual_addr() as usize;
 
         /* 映射程序头 */
         // 程序头表在内存中的起始虚拟地址
         // 程序头表一般是从LOAD段(且是代码段)开始
         let mut max_end_vpn = VirtPageNum(0);
         let mut need_dl: bool = false;
+        let mut first_load: bool = true;
 
         for i in 0..ph_count {
             // 程序头部的类型是Load, 代码段或数据段
@@ -411,6 +412,11 @@ impl MemorySet {
             if ph_type == Type::Load {
                 let start_va: VirtAddr = (ph.virtual_addr() as usize).into();
                 let end_va: VirtAddr = (ph.virtual_addr() as usize + ph.mem_size() as usize).into();
+                if first_load {
+                    // 这里是第一个LOAD段, 需要计算phdr的值
+                    ph_va = start_va.0 + elf_header.pt2.ph_offset() as usize;
+                    first_load = false;
+                }
 
                 // 注意用户要带U标志
                 let mut map_perm = MapPermission::U;
@@ -440,10 +446,6 @@ impl MemorySet {
                     Some(&elf_data[ph.offset() as usize..(ph.offset() + ph.file_size()) as usize]),
                     map_offset,
                 );
-            }
-            if ph_type == Type::Tls {
-                let start_va: VirtAddr = (ph.virtual_addr() as usize).into();
-                tls_ptr = Some(start_va.0);
             }
             // 判断是否需要动态链接
             if ph_type == Type::Interp {
@@ -631,7 +633,8 @@ impl MemorySet {
             {
                 let prepend_args = vec![String::from("/glibc/busybox"), String::from("sh")];
                 argv.splice(0..0, prepend_args);
-                if let Ok(busybox) = path_openat("/glibc/busybox", OpenFlags::empty(), AT_FDCWD, 0) {
+                if let Ok(busybox) = path_openat("/glibc/busybox", OpenFlags::empty(), AT_FDCWD, 0)
+                {
                     elf_file = busybox;
                 }
             }
@@ -1438,7 +1441,12 @@ impl MemorySet {
         if let Some(area) = self.areas.get_mut(&start_vpn) {
             let old_end_vpn = area.vpn_range.get_end();
             if old_end_vpn < new_end_vpn {
-                // 懒分配
+                // 如果懒分配, 这里不需要代码
+                // 直接分配新页
+                let alloc_vpn_range = VPNRange::new(old_end_vpn, new_end_vpn);
+                for vpn in alloc_vpn_range {
+                    area.alloc_one_page_framed_private(&mut self.page_table, vpn);
+                }
             } else {
                 let dealloc_vpn_range = VPNRange::new(new_end_vpn, old_end_vpn);
                 for vpn in dealloc_vpn_range {
@@ -1590,7 +1598,8 @@ impl MemorySet {
                             map_perm.insert(MapPermission::W);
                             let pte_flags = PTEFlags::from(map_perm);
                             let ppn = new_page.ppn();
-                            log::error!("vpn: {:#x}, ppn: {:#x}", vpn.0, ppn.0);
+                            // 8.20 tmp comment
+                            // log::error!("vpn: {:#x}, ppn: {:#x}", vpn.0, ppn.0);
                             self.page_table.map(vpn, ppn, pte_flags);
                             // 增加页的引用计数
                             area.pages.insert(va.floor(), Arc::new(new_page));
@@ -1625,7 +1634,7 @@ impl MemorySet {
                                     self.areas.range(..old_start_vpn).next_back()
                                 {
                                     let prev_end = prev_area.vpn_range.get_end();
-                                    log::warn!(
+                                    log::debug!(
                                         "[handle_lazy_allocation_area] stack lazy alloc, prev_end: {:#x}, old_start_vpn: {:#x}",
                                         prev_end.0,
                                         old_start_vpn.0
@@ -1633,7 +1642,7 @@ impl MemorySet {
 
                                     // 检查是否满足间距要求 (e.g., stack_guard_gap 页)
                                     if old_start_vpn.0 - prev_end.0 < STACK_GUARD_GAP_PAGES {
-                                        log::warn!("[handle_lazy_allocation_area] stack cannot grow: guard gap too small");
+                                        log::debug!("[handle_lazy_allocation_area] stack cannot grow: guard gap too small");
                                         return Err(Sig::SIGSEGV);
                                     }
                                 }
@@ -1641,7 +1650,7 @@ impl MemorySet {
                                 // 向下增长一页
                                 let mut area = self.areas.remove(&old_start_vpn).unwrap();
                                 let new_start_vpn = VirtPageNum(old_start_vpn.0 - 1);
-                                log::warn!(
+                                log::debug!(
                                     "[handle_lazy_allocation_area] stack lazy alloc, vpn: {:#x}, ppn: {:#x}",
                                     new_start_vpn.0,
                                     ppn.0
@@ -1671,7 +1680,7 @@ impl MemorySet {
                                 let vpn = VirtPageNum(vpn);
                                 if let Some(page) = pages.get(&vpn) {
                                     // 如果已经有页了, 则跳过
-                                    log::warn!(
+                                    log::debug!(
                                         "[handle_lazy_allocation_area] lazy alloc area, vpn: {:#x}, ppn: {:#x} already exists",
                                         vpn.0,
                                         page.ppn().0
@@ -1905,7 +1914,7 @@ impl MemorySet {
                             if area.vpn_range.contains_vpn(vpn) {
                                 let data_frame = area.pages.get(&vpn).unwrap();
                                 if Arc::strong_count(data_frame) == 1 {
-                                    log::warn!(
+                                    log::debug!(
                                         "[pre_handle_cow_and_lazy_alloc] arc strong count == 1, vpn: {:#x}",
                                         vpn.0
                                     );
@@ -1916,7 +1925,7 @@ impl MemorySet {
                                     flags.insert(PTEFlags::D);
                                     *pte = PageTableEntry::new(pte.ppn(), flags);
                                 } else {
-                                    log::warn!(
+                                    log::debug!(
                                         "[pre_handle_cow_and_lazy_alloc] arc strong count > 1, vpn: {:#x}",
                                         vpn.0
                                     );
@@ -1962,7 +1971,7 @@ impl MemorySet {
                                             pte_flags.insert(PTEFlags::W);
                                             #[cfg(target_arch = "loongarch64")]
                                             pte_flags.insert(PTEFlags::D);
-                                            log::warn!(
+                                            log::debug!(
                                                 "[pre_handle_cow_and_lazy_alloc] lazy alloc filebe, vpn: {:#x}, ppn: {:#x}",
                                                 vpn.0,
                                                 page.ppn().0
@@ -2119,6 +2128,19 @@ impl MemorySet {
                 va.0,
                 pte
             );
+            #[cfg(target_arch = "riscv64")]
+            if pte.is_valid() && pte.executable() {
+                log::error!(
+                    "[handle_recoverable_page_fault] page fault find pte, not COW, but writable"
+                );
+                let mut flags = pte.flags();
+                flags.insert(PTEFlags::W);
+                #[cfg(target_arch = "loongarch64")]
+                flags.insert(PTEFlags::D);
+                *pte = PageTableEntry::new(pte.ppn(), flags);
+                // 直接返回, 不处理
+                return Ok(());
+            }
             // 7.23 Debug
             self.page_table.dump_all_user_mapping();
             // 页表中有对应的页表项, 但不是COW, 同时也没有写权限
