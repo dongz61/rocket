@@ -193,6 +193,8 @@ make clean
 
 设计文档：[RocketOS决赛文档](./docs/RocketOS决赛文档.pdf)
 
+PPT演示：[PPT文件](./docs/火箭队-哈尔滨工业大学.pdf)
+
 ---
 
 **欢迎学习和修改本项目，用于教学、研究和实验操作系统开发 🚀**
